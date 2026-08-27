@@ -1,0 +1,1202 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Freebird 🐦 — Angry Birds Style</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.19.0/matter.min.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #1a1a2e;
+    overflow: hidden;
+    font-family: 'Segoe UI', Arial, sans-serif;
+    user-select: none;
+  }
+  canvas { display: block; }
+  #ui {
+    position: fixed; top: 0; left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 12px 24px;
+    background: linear-gradient(180deg, rgba(0,0,0,0.5) 0%, transparent 100%);
+    color: #fff; font-size: 18px; font-weight: bold;
+    pointer-events: none; z-index: 10;
+  }
+  #ui > * { pointer-events: auto; }
+  .score-display { text-shadow: 2px 2px 4px rgba(0,0,0,0.7); }
+  #restartBtn {
+    background: #e74c3c; border: none; color: #fff;
+    padding: 8px 20px; border-radius: 20px;
+    font-size: 16px; font-weight: bold; cursor: pointer;
+    box-shadow: 0 3px 10px rgba(0,0,0,0.3);
+    transition: transform 0.15s, background 0.15s;
+  }
+  #restartBtn:hover { background: #c0392b; transform: scale(1.05); }
+  #restartBtn:active { transform: scale(0.95); }
+  #levelInfo {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    background: rgba(0,0,0,0.85); color: #f1c40f;
+    padding: 30px 50px; border-radius: 16px; text-align: center;
+    font-size: 28px; font-weight: bold; z-index: 20;
+    box-shadow: 0 10px 40px rgba(0,0,0,0.5);
+    display: none;
+  }
+  #levelInfo .sub { font-size: 16px; color: #ecf0f1; margin-top: 8px; }
+  #birdsLeft {
+    position: fixed; bottom: 16px; left: 16px;
+    display: flex; gap: 8px; z-index: 10;
+  }
+  .bird-icon {
+    width: 36px; height: 36px; border-radius: 50%;
+    background: #e74c3c; border: 2px solid #c0392b;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 18px; transition: all 0.3s;
+  }
+  .bird-icon.used { opacity: 0.3; transform: scale(0.7); }
+  #instructions {
+    position: fixed; bottom: 16px; right: 16px;
+    background: rgba(0,0,0,0.6); color: #bdc3c7;
+    padding: 10px 16px; border-radius: 10px;
+    font-size: 13px; z-index: 10;
+  }
+</style>
+</head>
+<body>
+
+<div id="ui">
+  <div class="score-display">⭐ Очки: <span id="score">0</span></div>
+  <div class="score-display">🏆 Уровень: <span id="level">1</span></div>
+  <button id="restartBtn" onclick="restartLevel()">🔄 Заново</button>
+</div>
+
+<div id="birdsLeft"></div>
+
+<div id="instructions">
+  🖱️ Тяните птицу от катапульты и отпустите для запуска
+</div>
+
+<div id="levelInfo">
+  <div id="levelText"></div>
+  <div class="sub" id="levelSub"></div>
+</div>
+
+<canvas id="gameCanvas"></canvas>
+
+<script>
+// ─── Matter.js aliases ───────────────────────────────
+const { Engine, Render, Runner, Bodies, Body, Composite, Events,
+        Mouse, MouseConstraint, Vector, Query } = Matter;
+
+// ─── Game State ──────────────────────────────────────
+let engine, render, runner;
+let canvas, ctx;
+let W, H;
+let score = 0;
+let currentLevel = 1;
+let birds = [];
+let pigs = [];
+let blocks = [];
+let currentBird = null;
+let isDragging = false;
+let dragStart = null;
+let slingAnchor = { x: 0, y: 0 };
+let trajectoryPoints = [];
+let gameActive = true;
+let birdLaunched = false;
+let launchTimer = null;
+let particles = [];
+let clouds = [];
+let stars = [];
+let groundY;
+
+// ─── Constants ───────────────────────────────────────
+const SLING_X_RATIO = 0.18;
+const SLING_Y_RATIO = 0.62;
+const MAX_DRAG = 100;
+const LAUNCH_POWER = 0.035;
+const BIRD_RADIUS = 18;
+const BIRD_CATEGORY = 0x0001;
+const BLOCK_CATEGORY = 0x0002;
+const PIG_CATEGORY = 0x0004;
+const GROUND_CATEGORY = 0x0008;
+
+// ─── Initialization ──────────────────────────────────
+function init() {
+  canvas = document.getElementById('gameCanvas');
+  ctx = canvas.getContext('2d');
+  resize();
+  window.addEventListener('resize', resize);
+
+  // Create Matter engine (no built-in renderer — we render ourselves)
+  engine = Engine.create({ gravity: { x: 0, y: 1.2 } });
+
+  // Ground
+  groundY = H * 0.82;
+  const ground = Bodies.rectangle(W / 2, groundY + 30, W * 2, 60, {
+    isStatic: true,
+    friction: 0.8,
+    restitution: 0.2,
+    render: { visible: false },
+    label: 'ground',
+    collisionFilter: { category: GROUND_CATEGORY }
+  });
+
+  // Walls
+  const leftWall = Bodies.rectangle(-30, H / 2, 60, H * 2, { isStatic: true, label: 'wall' });
+  const rightWall = Bodies.rectangle(W + 30, H / 2, 60, H * 2, { isStatic: true, label: 'wall' });
+  const ceiling = Bodies.rectangle(W / 2, -30, W * 2, 60, { isStatic: true, label: 'wall' });
+
+  Composite.add(engine.world, [ground, leftWall, rightWall, ceiling]);
+
+  // Sling position
+  slingAnchor.x = W * SLING_X_RATIO;
+  slingAnchor.y = groundY - 8;
+
+  // Generate decorative elements
+  generateClouds();
+  generateStars();
+
+  // Mouse / touch input
+  setupInput();
+
+  // Collision events
+  Events.on(engine, 'collisionStart', handleCollisions);
+
+  // Start
+  runner = Runner.create();
+  Runner.run(runner, engine);
+
+  loadLevel(currentLevel);
+  gameLoop();
+}
+
+function resize() {
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = W;
+  canvas.height = H;
+  groundY = H * 0.82;
+  slingAnchor.x = W * SLING_X_RATIO;
+  slingAnchor.y = groundY - 8;
+}
+
+// ─── Decorative Elements ─────────────────────────────
+function generateClouds() {
+  clouds = [];
+  for (let i = 0; i < 6; i++) {
+    clouds.push({
+      x: Math.random() * W * 1.5 - W * 0.25,
+      y: 40 + Math.random() * H * 0.25,
+      w: 80 + Math.random() * 120,
+      speed: 0.15 + Math.random() * 0.25,
+      opacity: 0.3 + Math.random() * 0.4
+    });
+  }
+}
+
+function generateStars() {
+  stars = [];
+  for (let i = 0; i < 50; i++) {
+    stars.push({
+      x: Math.random() * W,
+      y: Math.random() * H * 0.5,
+      r: 0.5 + Math.random() * 1.5,
+      twinkle: Math.random() * Math.PI * 2,
+      speed: 0.02 + Math.random() * 0.04
+    });
+  }
+}
+
+// ─── Input Handling ──────────────────────────────────
+function setupInput() {
+  const getPos = (e) => {
+    if (e.touches) return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+    return { x: e.clientX, y: e.clientY };
+  };
+
+  const onStart = (e) => {
+    if (!gameActive || !currentBird || birdLaunched) return;
+    const pos = getPos(e);
+    const dx = pos.x - currentBird.position.x;
+    const dy = pos.y - currentBird.position.y;
+    if (Math.sqrt(dx * dx + dy * dy) < 50) {
+      isDragging = true;
+      dragStart = { x: currentBird.position.x, y: currentBird.position.y };
+    }
+  };
+
+  const onMove = (e) => {
+    if (!isDragging || !currentBird) return;
+    e.preventDefault();
+    const pos = getPos(e);
+    let dx = pos.x - slingAnchor.x;
+    let dy = pos.y - slingAnchor.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist > MAX_DRAG) {
+      dx = (dx / dist) * MAX_DRAG;
+      dy = (dy / dist) * MAX_DRAG;
+    }
+    Body.setPosition(currentBird, { x: slingAnchor.x + dx, y: slingAnchor.y + dy });
+    Body.setVelocity(currentBird, { x: 0, y: 0 });
+
+    // Trajectory dots
+    trajectoryPoints = [];
+    const power = LAUNCH_POWER;
+    const vx = -dx * power;
+    const vy = -dy * power;
+    for (let i = 1; i <= 30; i++) {
+      const t = i * 3;
+      trajectoryPoints.push({
+        x: slingAnchor.x + dx + vx * t,
+        y: slingAnchor.y + dy + vy * t + 0.5 * 1.2 * t * t
+      });
+    }
+  };
+
+  const onEnd = () => {
+    if (!isDragging || !currentBird) return;
+    isDragging = false;
+    trajectoryPoints = [];
+
+    const dx = slingAnchor.x - currentBird.position.x;
+    const dy = slingAnchor.y - currentBird.position.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+
+    if (dist < 10) {
+      Body.setPosition(currentBird, { x: slingAnchor.x, y: slingAnchor.y });
+      return;
+    }
+
+    const vx = dx * LAUNCH_POWER;
+    const vy = dy * LAUNCH_POWER;
+    Body.setVelocity(currentBird, { x: vx, y: vy });
+
+    birdLaunched = true;
+
+    // Auto-destroy bird after 5 seconds
+    clearTimeout(launchTimer);
+    launchTimer = setTimeout(() => {
+      if (currentBird && birdLaunched) {
+        removeBird(currentBird);
+        spawnNextBird();
+      }
+    }, 5000);
+  };
+
+  canvas.addEventListener('mousedown', onStart);
+  canvas.addEventListener('mousemove', onMove);
+  canvas.addEventListener('mouseup', onEnd);
+  canvas.addEventListener('touchstart', onStart, { passive: false });
+  canvas.addEventListener('touchmove', onMove, { passive: false });
+  canvas.addEventListener('touchend', onEnd);
+}
+
+// ─── Collision Handling ──────────────────────────────
+function handleCollisions(event) {
+  for (const pair of event.pairs) {
+    const a = pair.bodyA;
+    const b = pair.bodyB;
+
+    // Bird hits something
+    if (a.label === 'bird' || b.label === 'bird') {
+      const other = a.label === 'bird' ? b : a;
+      const bird = a.label === 'bird' ? a : b;
+      const speed = Vector.magnitude(bird.velocity);
+
+      if (speed > 3) {
+        if (other.label === 'pig') {
+          damagePig(other, speed * 3);
+          score += Math.floor(speed * 10);
+        } else if (other.label === 'block') {
+          damageBlock(other, speed * 2);
+          score += Math.floor(speed * 5);
+        } else if (other.label === 'ground') {
+          score += 0;
+        }
+      }
+    }
+
+    // Block hits pig
+    if ((a.label === 'block' && b.label === 'pig') ||
+        (a.label === 'pig' && b.label === 'block')) {
+      const pig = a.label === 'pig' ? a : b;
+      const block = a.label === 'pig' ? b : a;
+      const speed = Vector.magnitude(block.velocity);
+      if (speed > 2) {
+        damagePig(pig, speed * 4);
+      }
+    }
+
+    // Block hits block
+    if (a.label === 'block' && b.label === 'block') {
+      const speed = Vector.magnitude(a.velocity);
+      if (speed > 5) {
+        damageBlock(a, speed);
+        damageBlock(b, speed);
+      }
+    }
+  }
+  updateScore();
+}
+
+function damagePig(pig, amount) {
+  pig.pigHealth = (pig.pigHealth || 100) - amount;
+  pig.hitFlash = 8;
+
+  if (pig.pigHealth <= 0 && !pig.dead) {
+    pig.dead = true;
+    score += 500;
+    createExplosion(pig.position.x, pig.position.y, '#27ae60', 20);
+    updateScore();
+
+    setTimeout(() => {
+      Composite.remove(engine.world, pig);
+      pigs = pigs.filter(p => p !== pig);
+      checkWinCondition();
+    }, 300);
+  }
+}
+
+function damageBlock(block, amount) {
+  block.blockHealth = (block.blockHealth || 100) - amount;
+  block.hitFlash = 6;
+
+  if (block.blockHealth <= 0 && !block.dead) {
+    block.dead = true;
+    score += 100;
+    createExplosion(block.position.x, block.position.y, '#f39c12', 12);
+    updateScore();
+
+    setTimeout(() => {
+      Composite.remove(engine.world, block);
+      blocks = blocks.filter(bl => bl !== block);
+    }, 200);
+  }
+}
+
+// ─── Particle Effects ────────────────────────────────
+function createExplosion(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    const angle = (Math.PI * 2 * i) / count + Math.random() * 0.5;
+    const speed = 2 + Math.random() * 5;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 2,
+      life: 1,
+      decay: 0.02 + Math.random() * 0.02,
+      size: 3 + Math.random() * 5,
+      color
+    });
+  }
+}
+
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.15;
+    p.life -= p.decay;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+// ─── Bird Management ─────────────────────────────────
+function spawnNextBird() {
+  if (birds.length === 0) {
+    currentBird = null;
+    setTimeout(checkWinCondition, 1000);
+    return;
+  }
+
+  birdLaunched = false;
+  currentBird = birds.shift();
+  Body.setPosition(currentBird, { x: slingAnchor.x, y: slingAnchor.y });
+  Body.setVelocity(currentBird, { x: 0, y: 0 });
+  Body.setStatic(currentBird, true);
+  Composite.add(engine.world, currentBird);
+  updateBirdIcons();
+}
+
+function removeBird(bird) {
+  if (!bird) return;
+  createExplosion(bird.position.x, bird.position.y, '#e74c3c', 8);
+  Composite.remove(engine.world, bird);
+  if (currentBird === bird) currentBird = null;
+}
+
+// ─── Win / Lose ──────────────────────────────────────
+function checkWinCondition() {
+  const alivePigs = pigs.filter(p => !p.dead);
+  if (alivePigs.length === 0) {
+    gameActive = false;
+    const bonus = birds.length * 1000 + (currentBird ? 1000 : 0);
+    score += bonus;
+    updateScore();
+    showLevelMessage(`🎉 Уровень ${currentLevel} пройден!`, `+${bonus} бонусных очков. Нажмите "Заново" для следующего уровня.`);
+    currentLevel++;
+  } else if (birds.length === 0 && !currentBird) {
+    gameActive = false;
+    showLevelMessage('😔 Попробуйте снова!', 'Все птицы использованы. Нажмите "Заново".');
+  }
+}
+
+function showLevelMessage(text, sub) {
+  const el = document.getElementById('levelInfo');
+  document.getElementById('levelText').textContent = text;
+  document.getElementById('levelSub').textContent = sub;
+  el.style.display = 'block';
+  setTimeout(() => { el.style.display = 'none'; }, 4000);
+}
+
+function updateScore() {
+  document.getElementById('score').textContent = score;
+  document.getElementById('level').textContent = currentLevel;
+}
+
+function updateBirdIcons() {
+  const container = document.getElementById('birdsLeft');
+  container.innerHTML = '';
+  // Current bird
+  const total = birds.length + (currentBird && !birdLaunched ? 1 : 0) + (birdLaunched ? 1 : 0);
+  const remaining = birds.length + (currentBird && !birdLaunched ? 1 : 0);
+  for (let i = 0; i < total; i++) {
+    const icon = document.createElement('div');
+    icon.className = 'bird-icon' + (i >= remaining ? ' used' : '');
+    icon.textContent = '🐦';
+    container.appendChild(icon);
+  }
+}
+
+function restartLevel() {
+  // Clear everything
+  Composite.clear(engine.world, false);
+  birds = [];
+  pigs = [];
+  blocks = [];
+  particles = [];
+  currentBird = null;
+  birdLaunched = false;
+  isDragging = false;
+  trajectoryPoints = [];
+  clearTimeout(launchTimer);
+
+  document.getElementById('levelInfo').style.display = 'none';
+
+  // If won, go to next level; else retry
+  if (!gameActive && pigs.length === 0 && currentLevel > 1) {
+    // Keep currentLevel as incremented
+  } else if (!gameActive) {
+    score = Math.max(0, score - 500);
+  }
+
+  gameActive = true;
+
+  // Recreate ground & walls
+  const ground = Bodies.rectangle(W / 2, groundY + 30, W * 2, 60, {
+    isStatic: true, friction: 0.8, restitution: 0.2, label: 'ground'
+  });
+  const leftWall = Bodies.rectangle(-30, H / 2, 60, H * 2, { isStatic: true, label: 'wall' });
+  const rightWall = Bodies.rectangle(W + 30, H / 2, 60, H * 2, { isStatic: true, label: 'wall' });
+  const ceiling = Bodies.rectangle(W / 2, -30, W * 2, 60, { isStatic: true, label: 'wall' });
+  Composite.add(engine.world, [ground, leftWall, rightWall, ceiling]);
+
+  slingAnchor.x = W * SLING_X_RATIO;
+  slingAnchor.y = groundY - 8;
+
+  loadLevel(currentLevel);
+  updateScore();
+}
+
+// ─── Level Design ────────────────────────────────────
+function loadLevel(level) {
+  const patterns = [
+    // Level 1: Simple tower
+    () => {
+      const baseX = W * 0.6;
+      // 3 birds
+      for (let i = 0; i < 3; i++) spawnBird();
+      // Structure
+      addBlock(baseX, groundY - 25, 30, 50, 'wood');
+      addBlock(baseX + 60, groundY - 25, 30, 50, 'wood');
+      addBlock(baseX + 30, groundY - 65, 80, 15, 'wood');
+      addPig(baseX + 30, groundY - 85);
+      // Info
+      document.getElementById('level').textContent = currentLevel;
+    },
+    // Level 2: Fortress
+    () => {
+      const baseX = W * 0.55;
+      for (let i = 0; i < 4; i++) spawnBird();
+      // Base
+      addBlock(baseX - 40, groundY - 25, 20, 50, 'wood');
+      addBlock(baseX + 40, groundY - 25, 20, 50, 'wood');
+      addBlock(baseX, groundY - 25, 20, 50, 'wood');
+      addBlock(baseX + 80, groundY - 25, 20, 50, 'wood');
+      // Platform
+      addBlock(baseX + 20, groundY - 55, 140, 12, 'stone');
+      // Upper
+      addBlock(baseX - 10, groundY - 80, 20, 40, 'wood');
+      addBlock(baseX + 50, groundY - 80, 20, 40, 'wood');
+      addBlock(baseX + 20, groundY - 105, 80, 12, 'wood');
+      // Pigs
+      addPig(baseX, groundY - 80);
+      addPig(baseX + 40, groundY - 80);
+      // Extra tower on right
+      addBlock(baseX + 120, groundY - 25, 25, 50, 'stone');
+      addBlock(baseX + 120, groundY - 65, 25, 40, 'stone');
+      addPig(baseX + 120, groundY - 95);
+    },
+    // Level 3: Pyramid
+    () => {
+      const baseX = W * 0.58;
+      for (let i = 0; i < 5; i++) spawnBird();
+      // Row 1
+      for (let i = 0; i < 5; i++) {
+        addBlock(baseX + i * 35 - 70, groundY - 20, 30, 40, i % 2 === 0 ? 'wood' : 'stone');
+      }
+      // Row 2
+      for (let i = 0; i < 3; i++) {
+        addBlock(baseX + i * 35 - 35, groundY - 55, 30, 30, 'wood');
+      }
+      // Row 3
+      addBlock(baseX, groundY - 80, 40, 20, 'stone');
+      // Pigs inside
+      addPig(baseX - 35, groundY - 20);
+      addPig(baseX + 35, groundY - 20);
+      addPig(baseX, groundY - 55);
+      // Side towers
+      addBlock(baseX - 130, groundY - 25, 30, 50, 'stone');
+      addBlock(baseX - 130, groundY - 65, 30, 40, 'wood');
+      addPig(baseX - 130, groundY - 95);
+    },
+    // Level 4: Castle
+    () => {
+      const baseX = W * 0.55;
+      for (let i = 0; i < 5; i++) spawnBird();
+      // Castle walls
+      addBlock(baseX - 80, groundY - 50, 25, 100, 'stone');
+      addBlock(baseX + 80, groundY - 50, 25, 100, 'stone');
+      addBlock(baseX - 80, groundY - 110, 30, 20, 'stone');
+      addBlock(baseX + 80, groundY - 110, 30, 20, 'stone');
+      // Platform
+      addBlock(baseX, groundY - 105, 185, 12, 'stone');
+      // Interior
+      addBlock(baseX - 40, groundY - 25, 15, 50, 'wood');
+      addBlock(baseX + 40, groundY - 25, 15, 50, 'wood');
+      addBlock(baseX, groundY - 55, 95, 10, 'wood');
+      addBlock(baseX - 30, groundY - 75, 15, 30, 'wood');
+      addBlock(baseX + 30, groundY - 75, 15, 30, 'wood');
+      // Pigs
+      addPig(baseX - 20, groundY - 25);
+      addPig(baseX + 20, groundY - 25);
+      addPig(baseX, groundY - 75);
+      addPig(baseX, groundY - 130);
+    },
+    // Level 5: Grand Finale
+    () => {
+      const baseX = W * 0.55;
+      for (let i = 0; i < 6; i++) spawnBird();
+      // Left tower
+      addBlock(baseX - 150, groundY - 40, 30, 80, 'stone');
+      addBlock(baseX - 150, groundY - 90, 30, 20, 'stone');
+      addPig(baseX - 150, groundY - 115);
+      // Center fortress
+      addBlock(baseX - 50, groundY - 50, 25, 100, 'stone');
+      addBlock(baseX + 50, groundY - 50, 25, 100, 'stone');
+      addBlock(baseX, groundY - 105, 125, 12, 'stone');
+      addBlock(baseX - 30, groundY - 75, 15, 40, 'wood');
+      addBlock(baseX + 30, groundY - 75, 15, 40, 'wood');
+      addBlock(baseX, groundY - 125, 75, 12, 'wood');
+      addPig(baseX - 30, groundY - 50);
+      addPig(baseX + 30, groundY - 50);
+      addPig(baseX, groundY - 135);
+      // Right tower
+      addBlock(baseX + 150, groundY - 30, 35, 60, 'wood');
+      addBlock(baseX + 150, groundY - 70, 35, 20, 'wood');
+      addPig(baseX + 150, groundY - 95);
+    }
+  ];
+
+  const idx = (level - 1) % patterns.length;
+  patterns[idx]();
+
+  if (level > patterns.length) {
+    showLevelMessage(`🎯 Уровень ${level}`, 'Сложность увеличивается!');
+  }
+
+  updateBirdIcons();
+}
+
+function spawnBird() {
+  const bird = Bodies.circle(50 + birds.length * 25, groundY - 15, BIRD_RADIUS, {
+    restitution: 0.4,
+    friction: 0.5,
+    density: 0.005,
+    label: 'bird',
+    render: { visible: false }
+  });
+  bird.birdColor = `hsl(${Math.random() * 30}, 85%, ${50 + Math.random() * 15}%)`;
+  birds.push(bird);
+}
+
+function addBlock(x, y, w, h, type) {
+  const props = {
+    wood: { density: 0.003, friction: 0.6, restitution: 0.2, health: 80, color: '#c8803a' },
+    stone: { density: 0.006, friction: 0.8, restitution: 0.1, health: 150, color: '#7f8c8d' },
+    glass: { density: 0.002, friction: 0.3, restitution: 0.4, health: 40, color: '#3498db' }
+  };
+  const p = props[type] || props.wood;
+
+  const block = Bodies.rectangle(x, y, w, h, {
+    density: p.density,
+    friction: p.friction,
+    restitution: p.restitution,
+    label: 'block',
+    render: { visible: false }
+  });
+  block.blockHealth = p.health;
+  block.blockColor = p.color;
+  block.blockType = type;
+  block.blockW = w;
+  block.blockH = h;
+  blocks.push(block);
+  Composite.add(engine.world, block);
+}
+
+function addPig(x, y) {
+  const pig = Bodies.circle(x, y, 16, {
+    density: 0.003,
+    friction: 0.5,
+    restitution: 0.3,
+    label: 'pig',
+    render: { visible: false }
+  });
+  pig.pigHealth = 100;
+  pigs.push(pig);
+  Composite.add(engine.world, pig);
+}
+
+// ─── Rendering ───────────────────────────────────────
+function gameLoop() {
+  draw();
+  updateParticles();
+  requestAnimationFrame(gameLoop);
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  // Sky gradient
+  const skyGrad = ctx.createLinearGradient(0, 0, 0, H);
+  skyGrad.addColorStop(0, '#0f0c29');
+  skyGrad.addColorStop(0.4, '#302b63');
+  skyGrad.addColorStop(0.7, '#24243e');
+  skyGrad.addColorStop(1, '#1a1a2e');
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Stars
+  for (const s of stars) {
+    s.twinkle += s.speed;
+    const alpha = 0.3 + 0.7 * Math.abs(Math.sin(s.twinkle));
+    ctx.fillStyle = `rgba(255, 255, 255, ${alpha})`;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Clouds
+  for (const c of clouds) {
+    c.x += c.speed;
+    if (c.x > W + c.w) c.x = -c.w;
+    drawCloud(c.x, c.y, c.w, c.opacity);
+  }
+
+  // Moon
+  drawMoon();
+
+  // Ground
+  drawGround();
+
+  // Slingshot
+  drawSlingshot();
+
+  // Trajectory dots
+  drawTrajectory();
+
+  // Blocks
+  for (const b of blocks) {
+    if (!b.dead) drawBlock(b);
+  }
+
+  // Pigs
+  for (const p of pigs) {
+    if (!p.dead) drawPig(p);
+  }
+
+  // Birds on ground (waiting)
+  for (const b of birds) {
+    drawBirdWaiting(b);
+  }
+
+  // Current bird (on sling or launched)
+  if (currentBird) {
+    drawBird(currentBird);
+  }
+
+  // Rubber band
+  if (currentBird && !birdLaunched && !isDragging) {
+    drawRubberBand(currentBird.position.x, currentBird.position.y, false);
+  }
+  if (currentBird && isDragging) {
+    drawRubberBand(currentBird.position.x, currentBird.position.y, true);
+  }
+
+  // Particles
+  for (const p of particles) {
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  // Bird trail
+  if (currentBird && birdLaunched) {
+    drawBirdTrail();
+  }
+}
+
+function drawMoon() {
+  const mx = W * 0.82, my = H * 0.12, mr = 40;
+  // Glow
+  const glow = ctx.createRadialGradient(mx, my, mr * 0.5, mx, my, mr * 3);
+  glow.addColorStop(0, 'rgba(255, 255, 200, 0.15)');
+  glow.addColorStop(1, 'rgba(255, 255, 200, 0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(mx, my, mr * 3, 0, Math.PI * 2);
+  ctx.fill();
+  // Moon
+  ctx.fillStyle = '#f5f5dc';
+  ctx.beginPath();
+  ctx.arc(mx, my, mr, 0, Math.PI * 2);
+  ctx.fill();
+  // Craters
+  ctx.fillStyle = 'rgba(200, 200, 180, 0.4)';
+  ctx.beginPath(); ctx.arc(mx - 12, my - 8, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(mx + 10, my + 5, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(mx - 5, my + 12, 3, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawGround() {
+  // Grass
+  const grassGrad = ctx.createLinearGradient(0, groundY - 10, 0, groundY + 30);
+  grassGrad.addColorStop(0, '#2ecc71');
+  grassGrad.addColorStop(0.3, '#27ae60');
+  grassGrad.addColorStop(1, '#1e8449');
+  ctx.fillStyle = grassGrad;
+  ctx.fillRect(0, groundY - 5, W, 50);
+
+  // Dirt
+  const dirtGrad = ctx.createLinearGradient(0, groundY + 25, 0, H);
+  dirtGrad.addColorStop(0, '#8B6914');
+  dirtGrad.addColorStop(1, '#5D4E37');
+  ctx.fillStyle = dirtGrad;
+  ctx.fillRect(0, groundY + 25, W, H - groundY);
+
+  // Grass blades
+  ctx.strokeStyle = '#27ae60';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < W; i += 12) {
+    const h = 4 + Math.sin(i * 0.3) * 3;
+    ctx.beginPath();
+    ctx.moveTo(i, groundY - 5);
+    ctx.quadraticCurveTo(i + 3, groundY - 5 - h, i + 6, groundY - 5);
+    ctx.stroke();
+  }
+}
+
+function drawSlingshot() {
+  const sx = slingAnchor.x;
+  const sy = slingAnchor.y;
+
+  // Back fork
+  ctx.fillStyle = '#5D4037';
+  ctx.beginPath();
+  ctx.moveTo(sx - 12, sy + 45);
+  ctx.lineTo(sx - 8, sy);
+  ctx.lineTo(sx - 2, sy);
+  ctx.lineTo(sx - 6, sy + 45);
+  ctx.closePath();
+  ctx.fill();
+
+  // Front fork
+  ctx.fillStyle = '#6D4C41';
+  ctx.beginPath();
+  ctx.moveTo(sx + 12, sy + 45);
+  ctx.lineTo(sx + 8, sy);
+  ctx.lineTo(sx + 2, sy);
+  ctx.lineTo(sx + 6, sy + 45);
+  ctx.closePath();
+  ctx.fill();
+
+  // Fork tips
+  ctx.fillStyle = '#4E342E';
+  ctx.beginPath(); ctx.arc(sx - 5, sy - 2, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(sx + 5, sy - 2, 4, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawRubberBand(bx, by, isDrag) {
+  if (!isDrag) return;
+  // Back band (behind bird)
+  ctx.strokeStyle = '#2c3e50';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(slingAnchor.x - 5, slingAnchor.y - 2);
+  ctx.lineTo(bx, by);
+  ctx.stroke();
+}
+
+function drawBird(bird) {
+  const x = bird.position.x, y = bird.position.y;
+  const r = BIRD_RADIUS;
+
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.beginPath();
+  ctx.ellipse(x + 2, y + r + 3, r * 0.8, 4, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Body
+  const grad = ctx.createRadialGradient(x - 3, y - 3, 2, x, y, r);
+  grad.addColorStop(0, '#ff6b6b');
+  grad.addColorStop(0.7, '#e74c3c');
+  grad.addColorStop(1, '#c0392b');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Belly
+  ctx.fillStyle = '#fadbd8';
+  ctx.beginPath();
+  ctx.ellipse(x + 2, y + 5, r * 0.5, r * 0.35, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Eyes
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(x - 5, y - 4, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 5, y - 4, 6, 0, Math.PI * 2); ctx.fill();
+
+  // Pupils
+  const vel = bird.velocity || { x: 0, y: 0 };
+  const px = Math.min(2, Math.max(-2, vel.x * 0.3));
+  const py = Math.min(2, Math.max(-2, vel.y * 0.3));
+  ctx.fillStyle = '#1a1a2e';
+  ctx.beginPath(); ctx.arc(x - 5 + px, y - 4 + py, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 5 + px, y - 4 + py, 3, 0, Math.PI * 2); ctx.fill();
+
+  // Eyebrows (angry!)
+  ctx.strokeStyle = '#1a1a2e';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.moveTo(x - 10, y - 10);
+  ctx.lineTo(x - 3, y - 8);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x + 10, y - 10);
+  ctx.lineTo(x + 3, y - 8);
+  ctx.stroke();
+
+  // Beak
+  ctx.fillStyle = '#f39c12';
+  ctx.beginPath();
+  ctx.moveTo(x - 2, y + 1);
+  ctx.lineTo(x + 8, y + 2);
+  ctx.lineTo(x - 1, y + 6);
+  ctx.closePath();
+  ctx.fill();
+
+  // Tail feathers
+  ctx.fillStyle = '#c0392b';
+  const angle = Math.atan2(vel.y, vel.x);
+  ctx.save();
+  ctx.translate(x - Math.cos(angle) * r, y - Math.sin(angle) * r);
+  ctx.rotate(angle);
+  for (let i = -1; i <= 1; i++) {
+    ctx.beginPath();
+    ctx.ellipse(-6, i * 4, 8, 2, i * 0.3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawBirdWaiting(bird) {
+  const x = bird.position.x, y = bird.position.y;
+
+  ctx.fillStyle = 'rgba(0,0,0,0.1)';
+  ctx.beginPath();
+  ctx.ellipse(x + 1, y + 14, 12, 3, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  const grad = ctx.createRadialGradient(x - 2, y - 2, 1, x, y, 14);
+  grad.addColorStop(0, '#ff6b6b');
+  grad.addColorStop(1, '#c0392b');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(x, y, 14, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(x - 4, y - 3, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 4, y - 3, 4, 0, Math.PI * 2); ctx.fill();
+
+  ctx.fillStyle = '#1a1a2e';
+  ctx.beginPath(); ctx.arc(x - 4, y - 3, 2, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 4, y - 3, 2, 0, Math.PI * 2); ctx.fill();
+
+  ctx.fillStyle = '#f39c12';
+  ctx.beginPath();
+  ctx.moveTo(x - 1, y + 1);
+  ctx.lineTo(x + 6, y + 2);
+  ctx.lineTo(x, y + 5);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawBlock(block) {
+  const x = block.position.x;
+  const y = block.position.y;
+  const angle = block.angle;
+  const w = block.blockW;
+  const h = block.blockH;
+  const color = block.blockColor;
+  const hp = block.blockHealth / (block.blockType === 'stone' ? 150 : block.blockType === 'glass' ? 40 : 80);
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.1)';
+  ctx.fillRect(-w / 2 + 3, -h / 2 + 3, w, h);
+
+  // Block body
+  const grad = ctx.createLinearGradient(-w / 2, -h / 2, w / 2, h / 2);
+  const baseColor = hp < 0.3 ? '#e74c3c' : color;
+  grad.addColorStop(0, baseColor);
+  grad.addColorStop(1, shadeColor(baseColor, -30));
+  ctx.fillStyle = grad;
+
+  // Hit flash
+  if (block.hitFlash > 0) {
+    ctx.fillStyle = '#fff';
+    block.hitFlash--;
+  }
+
+  // Rounded rect
+  const cr = 3;
+  ctx.beginPath();
+  ctx.moveTo(-w / 2 + cr, -h / 2);
+  ctx.lineTo(w / 2 - cr, -h / 2);
+  ctx.arcTo(w / 2, -h / 2, w / 2, -h / 2 + cr, cr);
+  ctx.lineTo(w / 2, h / 2 - cr);
+  ctx.arcTo(w / 2, h / 2, w / 2 - cr, h / 2, cr);
+  ctx.lineTo(-w / 2 + cr, h / 2);
+  ctx.arcTo(-w / 2, h / 2, -w / 2, h / 2 - cr, cr);
+  ctx.lineTo(-w / 2, -h / 2 + cr);
+  ctx.arcTo(-w / 2, -h / 2, -w / 2 + cr, -h / 2, cr);
+  ctx.closePath();
+  ctx.fill();
+
+  // Border
+  ctx.strokeStyle = 'rgba(0,0,0,0.2)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Texture lines
+  ctx.strokeStyle = 'rgba(0,0,0,0.1)';
+  ctx.lineWidth = 1;
+  if (block.blockType === 'wood') {
+    ctx.beginPath();
+    ctx.moveTo(-w / 2, 0);
+    ctx.lineTo(w / 2, 0);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(-w / 2, -h / 4);
+    ctx.lineTo(w / 2, -h / 4);
+    ctx.stroke();
+  } else if (block.blockType === 'stone') {
+    ctx.beginPath();
+    ctx.moveTo(-w / 4, -h / 2);
+    ctx.lineTo(-w / 4, h / 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(w / 4, -h / 2);
+    ctx.lineTo(w / 4, h / 2);
+    ctx.stroke();
+  }
+
+  // Crack effect when damaged
+  if (hp < 0.6) {
+    ctx.strokeStyle = 'rgba(0,0,0,0.4)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(-w * 0.2, -h * 0.3);
+    ctx.lineTo(w * 0.1, 0);
+    ctx.lineTo(-w * 0.1, h * 0.2);
+    ctx.stroke();
+  }
+  if (hp < 0.3) {
+    ctx.beginPath();
+    ctx.moveTo(w * 0.2, -h * 0.2);
+    ctx.lineTo(-w * 0.1, h * 0.1);
+    ctx.lineTo(w * 0.15, h * 0.35);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawPig(pig) {
+  const x = pig.position.x;
+  const y = pig.position.y;
+  const r = 16;
+  const hp = pig.pigHealth / 100;
+
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.beginPath();
+  ctx.ellipse(x + 1, y + r + 2, r * 0.7, 3, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Body
+  const grad = ctx.createRadialGradient(x - 2, y - 2, 2, x, y, r);
+  grad.addColorStop(0, hp < 0.4 ? '#f1948a' : '#58d68d');
+  grad.addColorStop(1, hp < 0.4 ? '#e74c3c' : '#27ae60');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Snout
+  ctx.fillStyle = hp < 0.4 ? '#f5b7b1' : '#82e0aa';
+  ctx.beginPath();
+  ctx.ellipse(x, y + 3, 8, 5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Nostrils
+  ctx.fillStyle = '#1a5e1a';
+  ctx.beginPath(); ctx.arc(x - 2, y + 3, 1.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 2, y + 3, 1.5, 0, Math.PI * 2); ctx.fill();
+
+  // Eyes
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(x - 5, y - 4, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 5, y - 4, 5, 0, Math.PI * 2); ctx.fill();
+
+  // Pupils
+  ctx.fillStyle = '#1a1a2e';
+  ctx.beginPath(); ctx.arc(x - 5, y - 4, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + 5, y - 4, 2.5, 0, Math.PI * 2); ctx.fill();
+
+  // Hit flash
+  if (pig.hitFlash > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${pig.hitFlash / 10})`;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+    pig.hitFlash--;
+  }
+
+  // Hurt expression
+  if (hp < 0.5) {
+    ctx.strokeStyle = '#1a1a2e';
+    ctx.lineWidth = 1.5;
+    // Worried eyebrows
+    ctx.beginPath();
+    ctx.moveTo(x - 8, y - 8);
+    ctx.quadraticCurveTo(x - 5, y - 11, x - 2, y - 8);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x + 8, y - 8);
+    ctx.quadraticCurveTo(x + 5, y - 11, x + 2, y - 8);
+    ctx.stroke();
+    // Sad mouth
+    ctx.beginPath();
+    ctx.arc(x, y + 10, 4, Math.PI * 1.2, Math.PI * 1.8);
+    ctx.stroke();
+  }
+
+  // Crown for hard pigs
+  if (currentLevel >= 3) {
+    ctx.fillStyle = '#f1c40f';
+    ctx.beginPath();
+    ctx.moveTo(x - 8, y - r + 2);
+    ctx.lineTo(x - 6, y - r - 6);
+    ctx.lineTo(x - 2, y - r);
+    ctx.lineTo(x, y - r - 8);
+    ctx.lineTo(x + 2, y - r);
+    ctx.lineTo(x + 6, y - r - 6);
+    ctx.lineTo(x + 8, y - r + 2);
+    ctx.closePath();
+    ctx.fill();
+  }
+}
+
+function drawTrajectory() {
+  for (let i = 0; i < trajectoryPoints.length; i++) {
+    const p = trajectoryPoints[i];
+    if (p.x < 0 || p.x > W || p.y > groundY) break;
+    const alpha = 1 - i / trajectoryPoints.length;
+    const size = 3 * (1 - i / trajectoryPoints.length);
+    ctx.fillStyle = `rgba(255, 255, 255, ${alpha * 0.6})`;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawBirdTrail() {
+  if (!currentBird || !birdLaunched) return;
+  const trail = currentBird.position;
+  // Simple fade trail using saved positions
+  ctx.fillStyle = 'rgba(231, 76, 60, 0.3)';
+  ctx.beginPath();
+  ctx.arc(trail.x, trail.y, 4, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawCloud(x, y, w, opacity) {
+  ctx.fillStyle = `rgba(255, 255, 255, ${opacity})`;
+  const h = w * 0.35;
+  ctx.beginPath();
+  ctx.ellipse(x, y, w * 0.5, h * 0.4, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.ellipse(x - w * 0.25, y + h * 0.1, w * 0.3, h * 0.3, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.ellipse(x + w * 0.25, y + h * 0.1, w * 0.35, h * 0.35, 0, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function shadeColor(color, percent) {
+  const num = parseInt(color.replace('#', ''), 16);
+  const amt = Math.round(2.55 * percent);
+  const R = Math.max(0, Math.min(255, (num >> 16) + amt));
+  const G = Math.max(0, Math.min(255, (num >> 8 & 0x00FF) + amt));
+  const B = Math.max(0, Math.min(255, (num & 0x0000FF) + amt));
+  return `rgb(${R},${G},${B})`;
+}
+
+// ─── Start! ──────────────────────────────────────────
+init();
+</script>
+</body>
+</html>
